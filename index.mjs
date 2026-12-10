@@ -57,6 +57,7 @@ const VIRTUAL_BASE = "codebuddy-cli://local"
 const DEFAULT_MODEL_CATALOG_TTL_MS = 5 * 60 * 1000
 const CATALOG_WAIT_MS = 1200
 const CATALOG_PROBE_TIMEOUT_MS = 45_000
+const CATALOG_PROBE_QUEUE_MS = 30_000
 const START_TIMEOUT_MS = 90_000
 const TURN_IDLE_TIMEOUT_MS = 10 * 60 * 1000
 const TOOL_RESULT_TIMEOUT_MS = 30 * 60 * 1000
@@ -176,27 +177,49 @@ function catalogFresh() {
 }
 
 // The models CodeBuddy offers this client. ACP reports them in session/new,
-// with the account's own limits and capabilities.
+// with the account's own limits and capabilities. Some CLI versions also (or
+// only) put the selectable list in the model config option, so merge both
+// sources instead of treating availableModels as the whole catalog.
 export function modelsFromSession(session) {
-  const available = session?.models?.availableModels
-  if (!Array.isArray(available)) return []
+  const available = Array.isArray(session?.models?.availableModels) ? session.models.availableModels : []
+  const configured = []
+  const collectOptions = (options) => {
+    if (!Array.isArray(options)) return
+    for (const option of options) {
+      if (!option || typeof option !== "object") continue
+      if (Array.isArray(option.options)) collectOptions(option.options)
+      else configured.push(option)
+    }
+  }
+  for (const config of Array.isArray(session?.configOptions) ? session.configOptions : []) {
+    if (config?.id === "model" || config?.category === "model") collectOptions(config.options)
+  }
+
   const out = []
   const seen = new Set()
-  for (const entry of available) {
-    if (!entry || typeof entry.modelId !== "string" || !entry.modelId) continue
-    if (seen.has(entry.modelId)) continue
-    seen.add(entry.modelId)
-    const meta = entry._meta && typeof entry._meta === "object" ? entry._meta : {}
-    const efforts = Array.isArray(meta.effortOptions)
-      ? meta.effortOptions.map((option) => option?.value).filter((value) => typeof value === "string" && value)
+  for (const entry of [...available, ...configured]) {
+    if (!entry || typeof entry !== "object") continue
+    const id = [entry.modelId, entry.id, entry.value].find((value) => typeof value === "string" && value)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const meta = entry._meta && typeof entry._meta === "object"
+      ? entry._meta
+      : entry.meta && typeof entry.meta === "object" ? entry.meta : {}
+    const effortOptions = Array.isArray(meta.effortOptions) ? meta.effortOptions : entry.effortOptions
+    const efforts = Array.isArray(effortOptions)
+      ? effortOptions.map((option) => option?.value ?? option).filter((value) => typeof value === "string" && value)
       : []
+    const context = positive(meta.maxInputTokens ?? entry.maxInputTokens, 0)
+    const output = positive(meta.maxOutputTokens ?? entry.maxOutputTokens, 0)
     out.push({
-      id: entry.modelId,
-      name: typeof entry.name === "string" && entry.name ? entry.name : entry.modelId,
-      context: positive(meta.maxInputTokens, 0) || undefined,
-      ...(positive(meta.maxOutputTokens, 0) ? { output: positive(meta.maxOutputTokens, 0) } : {}),
-      reasoning: meta.supportsReasoning === true || efforts.length > 0,
-      images: meta.supportsImages === true,
+      id,
+      name: typeof entry.name === "string" && entry.name
+        ? entry.name
+        : typeof entry.label === "string" && entry.label ? entry.label : id,
+      context: context || undefined,
+      ...(output ? { output } : {}),
+      reasoning: meta.supportsReasoning === true || entry.supportsReasoning === true || efforts.length > 0,
+      images: meta.supportsImages === true || entry.supportsImages === true,
       efforts,
       credits: typeof meta.credits === "string" ? meta.credits : undefined,
     })
@@ -207,8 +230,9 @@ export function modelsFromSession(session) {
 /**
  * Ask the CLI which models it offers by opening a session and closing it again.
  *
- * Magpie waits about two seconds for models(), so this runs in the background:
- * the first call returns the fallback list and later ones the real catalog.
+ * A request may use the fallback list while this runs in the background, but
+ * models() waits for the real catalog: answering it with placeholders made
+ * the picker look permanently incomplete when the host cached that answer.
  */
 function refreshCatalog(pool) {
   if (catalogPromise) return catalogPromise
@@ -225,7 +249,7 @@ function refreshCatalog(pool) {
         cwd: process.cwd(),
         env: childEnv(),
         startTimeoutMs: envNumber("CODEBUDDY_BRIDGE_START_TIMEOUT_MS", CATALOG_PROBE_TIMEOUT_MS),
-      }), modelsFromSession)
+      }), modelsFromSession, { waitMs: CATALOG_PROBE_QUEUE_MS })
       if (models.length) {
         catalog = models
         catalogAt = Date.now()
@@ -288,7 +312,7 @@ async function catalogFor(token, pool) {
         cwd: process.cwd(),
         env: childEnv(token),
         startTimeoutMs: envNumber("CODEBUDDY_BRIDGE_START_TIMEOUT_MS", CATALOG_PROBE_TIMEOUT_MS),
-      }), modelsFromSession)
+      }), modelsFromSession, { waitMs: CATALOG_PROBE_QUEUE_MS })
       if (!models.length) return cached?.models ?? fallbackCatalog()
       accountCatalogs.set(key, { at: Date.now(), models })
       while (accountCatalogs.size > ACCOUNT_CATALOG_LIMIT) {
@@ -1456,7 +1480,7 @@ export const CodeBuddyCliPlugin = async () => {
       models: async (_provider, context = {}) => {
         const token = validToken(context?.auth?.access ?? context?.auth?.key)
         if (context.auth != null && !token) throw new Error("this CodeBuddy account has no valid authorization")
-        const models = token ? await catalogFor(token, bridge.pool) : await currentCatalog({ pool: bridge.pool })
+        const models = token ? await catalogFor(token, bridge.pool) : await currentCatalog({ wait: true, pool: bridge.pool })
         const out = {}
         for (const model of models) {
           out[model.id] = {

@@ -1,8 +1,9 @@
 # 更新记录
 
-## 未发布
+## v0.1.8
 
 - 宿主退出或收到 SIGTERM / SIGINT / SIGHUP 时，回收本进程启动过的 `codebuddy --acp` 进程组。此前 CLI 以独立进程组启动，Magpie 重启或 supervisor 停止时没有清理钩子，遗留进程会被 init 收养并长期占用内存；新实例也无法识别它们。
+- 修复模型目录获取不全：多账号并行刷新时，超过进程上限的目录探测改为在上限内排队，不再直接返回只有 3 个模型的占位列表；同时合并 ACP `availableModels` 与 model config option 两种模型来源，并保留 `config_option_update` 带来的目录更新。无账号回调时，`provider.models()` 也等待真实目录，不再先交占位列表。
 
 ## v0.1.7
 

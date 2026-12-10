@@ -356,9 +356,16 @@ export class CodeBuddySession {
     const update = isObject(params.update) ? params.update : null
     if (!update) return
     const kind = text(update.sessionUpdate)
-    // The metadata notification that precedes the session/new response names a
-    // session id we do not know yet; it carries nothing a turn needs.
-    if (kind === "config_option_update" || kind === "available_commands_update") return
+    if (kind === "config_option_update") {
+      // This can precede the session/new response (naming the id that response
+      // is about to return) or arrive later with a fuller model list. Keep it:
+      // the catalog merges the model config option with availableModels.
+      if ((!this.sessionId || params.sessionId === this.sessionId) && Array.isArray(update.configOptions)) {
+        this.configOptions = update.configOptions
+      }
+      return
+    }
+    if (kind === "available_commands_update") return
     if (kind === "session_info_update") return
     if (kind === "usage_update") {
       const usage = usageOf(update)
@@ -573,7 +580,9 @@ export async function openCodeBuddySession({
     session.sessionId = text(opened.sessionId)
     session.models = isObject(opened.models) ? opened.models : null
     session.modes = isObject(opened.modes) ? opened.modes : null
-    session.configOptions = Array.isArray(opened.configOptions) ? opened.configOptions : null
+    session.configOptions = Array.isArray(opened.configOptions) && opened.configOptions.length
+      ? opened.configOptions
+      : session.configOptions
     session.currentModelId = text(session.models?.currentModelId)
     session.usage = { input: 0, output: 0, reasoning: 0, cacheRead: 0, credits: 0, contextUsed: 0, contextSize: 0 }
     return session

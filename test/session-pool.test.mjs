@@ -187,10 +187,13 @@ test("catalog probes share capacity and queued claims wake on release, abort and
   const probeFactory = factory()
   const probing = pool.probe(probeFactory.run, async () => { await inspected.promise; return "models" })
   await probeFactory.started
-  await assert.rejects(pool.probe(factory().run, () => []), unavailable)
+  const queuedProbe = pool.probe(factory().run, () => ["queued"], { waitMs: 1000 })
+  await assert.rejects(pool.probe(factory().run, () => [], { waitMs: 20 }), unavailable)
   assert.equal(counts.peak, 2)
   inspected.resolve()
   assert.equal(await probing, "models")
+  assert.deepEqual(await queuedProbe, ["queued"], "a queued catalog probe runs once a slot frees")
+  assert.equal(counts.peak, 2, "queued probes still share the process cap")
   assert.equal(counts.live, 1)
 
   const queued = pool.awaitTurn("a")

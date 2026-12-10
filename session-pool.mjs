@@ -194,9 +194,14 @@ export class SessionPool {
     return this.#retire(convKey)
   }
 
-  /** Catalog sessions use the same startup, stopping and capacity accounting. */
-  async probe(factory, inspect) {
-    const session = await this.#launch(factory)
+  /**
+   * Catalog sessions use the same startup, stopping and capacity accounting.
+   * A probe may wait for a slot: rejecting it merely because other catalog
+   * probes got there first made those accounts fall back to a placeholder
+   * model list, even though a slot was about to free.
+   */
+  async probe(factory, inspect, { waitMs = 0 } = {}) {
+    const session = await this.#launch(factory, true, waitMs)
     try {
       return await inspect(session)
     } finally {
@@ -253,7 +258,8 @@ export class SessionPool {
   // JavaScript runs selection and reservation synchronously, with no await
   // between counting slots and reserving one. Startup itself never holds a
   // global lock. Retirements keep their #all entry until stop() has completed.
-  async #reserve(evict) {
+  async #reserve(evict, waitMs = 0) {
+    const deadline = waitMs > 0 ? Date.now() + waitMs : 0
     for (;;) {
       this.#assertOpen()
       if (this.#all.size + this.#launching < this.#limits.maxProcs) {
@@ -268,14 +274,19 @@ export class SessionPool {
       const oldest = [...this.#sessions.entries()]
         .filter(([, session]) => !serving(session))
         .sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt)[0]
-      if (!oldest) throw this.#capacityError()
-      await this.#retire(oldest[0])
+      if (oldest) {
+        await this.#retire(oldest[0])
+        continue
+      }
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw this.#capacityError()
+      await this.#waitForChange(remaining)
     }
   }
 
-  #launch(factory, evict = true) {
+  #launch(factory, evict = true, waitMs = 0) {
     const pending = (async () => {
-      if (!await this.#reserve(evict)) return null
+      if (!await this.#reserve(evict, waitMs)) return null
       let reserved = true
       try {
         this.#assertOpen()
@@ -289,7 +300,10 @@ export class SessionPool {
         }
         return session
       } finally {
-        if (reserved) this.#launching--
+        if (reserved) {
+          this.#launching--
+          this.#changed()
+        }
       }
     })()
     this.#pending.add(pending)

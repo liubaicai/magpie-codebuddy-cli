@@ -477,6 +477,32 @@ test("the model catalog comes from the CLI's own session", async (t) => {
   assert.equal(models["model-b"].capabilities.attachment, undefined)
 })
 
+test("the model catalog merges availableModels with the model config option", async () => {
+  const { _internal } = await import("../index.mjs")
+  const models = _internal.modelsFromSession({
+    models: {
+      availableModels: [
+        { modelId: "model-a", name: "Model A", _meta: { maxInputTokens: 5000 } },
+      ],
+    },
+    configOptions: [
+      {
+        id: "model",
+        category: "model",
+        options: [
+          { value: "model-a", name: "Duplicate A" },
+          { group: "More", options: [{ value: "model-b", name: "Model B" }] },
+        ],
+      },
+      { id: "thought_level", category: "thought_level", options: [{ value: "high", name: "High" }] },
+    ],
+  })
+  assert.deepEqual(models.map((model) => [model.id, model.name]), [
+    ["model-a", "Model A"],
+    ["model-b", "Model B"],
+  ])
+})
+
 test("two turns reuse one process even after a CLI-discovery failure", async (t) => {
   const { dir, launcher, record } = fakeLaunch({
     // The second turn's prompt arrives on the SAME process, so the fake answers
@@ -822,7 +848,12 @@ test("parallel account catalog refreshes share the configured process cap", asyn
     else process.env.CODEBUDDY_BRIDGE_MAX_PROCS = oldLimit
     rmSync(dir, { recursive: true, force: true })
   })
-  await Promise.all(["catalog-account-a", "catalog-account-a", "catalog-account-b", "catalog-account-c"].map((access) =>
+  const catalogs = await Promise.all(["catalog-account-a", "catalog-account-a", "catalog-account-b", "catalog-account-c"].map((access) =>
     hooks.provider.models(undefined, { auth: { access } })))
-  assert.equal(readRecord(record).filter((row) => row.type === "session-opened").length, 1)
+  for (const models of catalogs) {
+    assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4.1-flash", "hy3"],
+      "every account gets the CLI catalog, not the placeholder list")
+  }
+  assert.equal(readRecord(record).filter((row) => row.type === "session-opened").length, 3,
+    "distinct accounts queue for the one process slot instead of being refused")
 })
