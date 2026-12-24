@@ -1,5 +1,10 @@
 # 更新记录
 
+## v0.1.9
+
+- 修复对话正文中泄漏模型推理文本的问题（[#5](https://github.com/liubaicai/magpie-codebuddy-cli/issues/5)）：此前请求体未携带 `thinking` 字段时，插件会将 ACP 的 `agent_thought_chunk` 拼入 `text_delta` 正文；在 Responses/Chat 经 Magpie 翻译且输出上限较小（如 `max_output_tokens <= 2048`）或未显式传 `thinking` 时，会导致思考文本直接出现在回答正文中。现改为除 `thinking.type = "disabled"` 外，思考流始终作为独立的 `thinking` 块发送，不再混入正文。
+- 推理强度解析新增读取 Magpie 的 `X-Magpie-Effort` 请求头，避免网关省略 `thinking` 或仅通过请求头传递档位时丢失 `--effort`。
+
 ## v0.1.8
 
 - 宿主退出或收到 SIGTERM / SIGINT / SIGHUP 时，回收本进程启动过的 `codebuddy --acp` 进程组。此前 CLI 以独立进程组启动，Magpie 重启或 supervisor 停止时没有清理钩子，遗留进程会被 init 收养并长期占用内存；新实例也无法识别它们。

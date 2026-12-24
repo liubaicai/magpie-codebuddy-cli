@@ -45,11 +45,11 @@ const parseEvents = (text) =>
     .filter(Boolean)
 
 // Drive one Anthropic request through the plugin's loader.
-async function ask(hooks, body) {
+async function ask(hooks, body, headers) {
   const loader = await hooks.auth.loader()
   const response = await loader.fetch("codebuddy-cli://local/v1/messages", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body),
   })
   const text = await response.text()
@@ -239,32 +239,76 @@ test("whitespace lead is optional and never added to a nonstream reply", async (
   assert.equal(json.content[1].text, "answer")
 })
 
-test("without a thinking request the thought text is sent as the answer", async (t) => {
-  // A gateway drops thinking blocks when the client did not ask for thinking, so
-  // sending them would leave the client with nothing while the model works.
-  const { dir, launcher } = fakeLaunch({ prompts: [{ thinking: ["pondering"], text: ["answer"] }] })
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+test("without a thinking field the thought text stays in a thinking block and never pollutes text", async (t) => {
+  const recordsDir = mkdtempSync(join(tmpdir(), "cbc-nothink-"))
+  const argvRecord = join(recordsDir, "argv.jsonl")
+  const { dir, launcher } = fakeLaunch({
+    argvRecord,
+    prompts: [
+      { thinking: ["The user asks to reply only 'OK'."], text: ["OK"] },
+      { thinking: ["Still thinking quietly."], text: ["OK"] },
+    ],
+  })
+  cleanups.push(() => {
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(recordsDir, { recursive: true, force: true })
+  })
   process.env.CODEBUDDY_PATH = launcher
   t.after(() => {
     delete process.env.CODEBUDDY_PATH
     cleanupAll()
   })
 
-  const { CodeBuddyCliPlugin } = await import("../index.mjs")
+  const { CodeBuddyCliPlugin } = await import(`../index.mjs?nothink=${Date.now()}`)
   const hooks = await CodeBuddyCliPlugin()
   t.after(() => hooks.dispose?.())
 
-  const { events } = await ask(hooks, {
-    model: "codebuddy-cli/hy3",
-    max_tokens: 100,
-    stream: true,
-    messages: [{ role: "user", content: "hi" }],
-  })
+  // Simulate Magpie translating a Responses/Chat request with a small output cap:
+  // `thinking` is omitted from the body while `x-magpie-effort` carries the level.
+  const { status, events } = await ask(
+    hooks,
+    {
+      model: "codebuddy-cli/hy3",
+      max_tokens: 1024,
+      stream: true,
+      messages: [{ role: "user", content: "只回复：OK" }],
+    },
+    { "X-Magpie-Effort": "high" },
+  )
+  assert.equal(status, 200)
   const blocks = blocksOf(events)
-  assert.ok(!blocks.some((block) => block.type === "thinking"), "no thinking block without a request for one")
-  const text = blocks.filter((block) => block.type === "text").map((block) => block.text).join("")
-  assert.match(text, /pondering/)
-  assert.match(text, /answer/)
+  assert.deepEqual(blocks.map((block) => block.type), ["thinking", "text"])
+  assert.equal(blocks[0].thinking, "The user asks to reply only 'OK'.")
+  assert.equal(blocks[1].text, "OK")
+
+  const launches = readFileSync(argvRecord, "utf8").trim().split("\n").map(JSON.parse)
+  assert.ok(
+    launches.some((args) => args.includes("--effort") && args[args.indexOf("--effort") + 1] === "high"),
+    "x-magpie-effort must reach the CLI even when body.thinking is omitted",
+  )
+
+  // Non-streaming follow-up turn without body.thinking reuses the session and
+  // also keeps thinking separate from text.
+  const loader = await hooks.auth.loader()
+  const nonStream = await loader.fetch("codebuddy-cli://local/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-magpie-effort": "high" },
+    body: JSON.stringify({
+      model: "codebuddy-cli/hy3",
+      max_tokens: 1024,
+      stream: false,
+      messages: [
+        { role: "user", content: "只回复：OK" },
+        { role: "assistant", content: "OK" },
+        { role: "user", content: "再来一次，只回复：OK" },
+      ],
+    }),
+  })
+  assert.equal(nonStream.status, 200)
+  const json = await nonStream.json()
+  assert.deepEqual(json.content.map((block) => block.type), ["thinking", "text"])
+  assert.equal(json.content[0].thinking, "Still thinking quietly.")
+  assert.equal(json.content[1].text, "OK")
 })
 
 test("thinking can be turned off for a request", async (t) => {

@@ -479,6 +479,14 @@ test("no effort is read from a request that names none", () => {
   assert.equal(requestedEffort(undefined), "")
 })
 
+test("x-magpie-effort header supplies the effort when the body omits it or only gives a budget", () => {
+  assert.equal(requestedEffort({}, { "X-Magpie-Effort": "high" }), "high")
+  assert.equal(requestedEffort({}, new Headers({ "x-magpie-effort": "xhigh" })), "xhigh")
+  assert.equal(requestedEffort({ thinking: { type: "enabled", budget_tokens: 16384 } }, { "x-magpie-effort": "max" }), "max")
+  assert.equal(requestedEffort({ output_config: { effort: "low" } }, { "x-magpie-effort": "high" }), "low")
+  assert.equal(requestedEffort({}, { "x-magpie-effort": "invalid" }), "")
+})
+
 // ---- permission policy ---------------------------------------------------
 
 const options = [

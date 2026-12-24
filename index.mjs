@@ -406,16 +406,44 @@ export function accountOf(token) {
 
 const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
+function headerValue(headers, name) {
+  if (!headers) return ""
+  if (typeof headers.get === "function") return headers.get(name) ?? ""
+  const lower = name.toLowerCase()
+  if (Array.isArray(headers)) {
+    for (const entry of headers) {
+      if (Array.isArray(entry) && String(entry[0] ?? "").toLowerCase() === lower) {
+        return String(entry[1] ?? "")
+      }
+    }
+    return ""
+  }
+  if (typeof headers === "object") {
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === lower) return Array.isArray(value) ? String(value[0] ?? "") : String(value ?? "")
+    }
+  }
+  return ""
+}
+
 /**
  * The reasoning effort this request asks for.
  *
  * A picker selection reaches a provider as `reasoning_effort` (what an AI SDK
- * model variant sends) or `effort`; a client may also state it in the Anthropic
- * `thinking` budget, which is a token count rather than a level. CodeBuddy takes
- * a level, so the first two are used as they are and the budget is mapped.
+ * model variant sends), `effort`, or Magpie's `x-magpie-effort` header; a
+ * client may also state it in the Anthropic `thinking` budget, which is a token
+ * count rather than a level. CodeBuddy takes a level, so explicit levels win
+ * and the budget is mapped as a fallback.
  */
-export function requestedEffort(body) {
-  const direct = [body?.output_config?.effort, body?.reasoning_effort, body?.reasoning?.effort, body?.effort, body?.reasoningEffort]
+export function requestedEffort(body, headers) {
+  const direct = [
+    body?.output_config?.effort,
+    body?.reasoning_effort,
+    body?.reasoning?.effort,
+    body?.effort,
+    body?.reasoningEffort,
+    headerValue(headers, "x-magpie-effort"),
+  ]
     .map((value) => String(value ?? "").trim().toLowerCase())
     .find((value) => EFFORT_LEVELS.includes(value))
   if (direct) return direct
@@ -739,29 +767,27 @@ function anthropicStream(session, turn, body, msgId, signal) {
             continue
           }
           if (event.type === "thinking") {
-            // CodeBuddy's thought stream, which is what makes the wait visible.
-            //
-            // A gateway in front of this plugin drops thinking blocks unless the
-            // *client's own* request asked for thinking (`thinking.type` present
-            // and not "disabled"). When the client did not ask, sending thinking
-            // would be discarded and the user would see nothing while the model
-            // works — the silence this bridge is meant to remove. In that case the
-            // thought text goes out as the answer instead.
+            // CodeBuddy's thought stream. Always emit thought chunks as
+            // Anthropic thinking blocks unless the request explicitly disabled
+            // thinking. Never merge thoughts into ordinary text deltas: Magpie
+            // translates thinking blocks cleanly for Messages, Responses, and
+            // Chat clients, whereas emitting thoughts as text pollutes the
+            // answer whenever a request omits `thinking` (for example, when
+            // Magpie translates a Responses/Chat request with a small output
+            // cap and passes the chosen level in `x-magpie-effort`).
             const thinkingType = body.thinking?.type
             if (thinkingType === "disabled") continue
             const askedForThinking = thinkingType === "enabled" || thinkingType === "adaptive"
-            if (askedForThinking) {
+            if (askedForThinking && event.text && !open && content.length === 0 && body.stream !== false &&
+                process.env.CODEBUDDY_BRIDGE_THINKING_LEAD !== "0") {
               // Magpie holds untrusted reasoning until ordinary content begins.
               // Only after a real thought arrives, emit one whitespace text block
               // to release that hold. Empty text/pings do not release it. Keep
               // nonstream responses and already-started answers unchanged.
-              if (event.text && !open && content.length === 0 && body.stream !== false &&
-                  process.env.CODEBUDDY_BRIDGE_THINKING_LEAD !== "0") {
-                emitDelta("text", STREAM_THINKING_LEAD)
-                emittedOutput -= STREAM_THINKING_LEAD.length // not model output
-              }
-              emitDelta("thinking", event.text)
-            } else emitDelta("text", event.text)
+              emitDelta("text", STREAM_THINKING_LEAD)
+              emittedOutput -= STREAM_THINKING_LEAD.length // not model output
+            }
+            emitDelta("thinking", event.text)
             continue
           }
           if (event.type === "usage") continue
@@ -1002,7 +1028,7 @@ async function handleCountTokens(body) {
  * turn whose tools just ran (resolve them, keep streaming), and a request whose
  * history no longer matches the live session (start a fresh one).
  */
-async function handleMessages(body, signal, bridge, authToken) {
+async function handleMessages(body, signal, bridge, authToken, headers) {
   validateBody(body)
   const canonical = canonicalBody(body)
 
@@ -1014,7 +1040,7 @@ async function handleMessages(body, signal, bridge, authToken) {
   const modelId = model?.id ?? (requested.includes("/") ? requested.split("/").pop() : requested)
 
   // The effort the client's picker selected, passed to CodeBuddy as `--effort`.
-  const wantedEffort = requestedEffort(body)
+  const wantedEffort = requestedEffort(body, headers)
   const levels = (model?.efforts ?? []).filter((level) => EFFORT_LEVELS.includes(level))
   const rank = EFFORT_LEVELS.indexOf(wantedEffort)
   const effort = wantedEffort && levels.length
@@ -1448,7 +1474,8 @@ export const CodeBuddyCliPlugin = async () => {
           // account, and Magpie routes between them.
           try {
             const token = await tokenOf(getAuth)
-            const response = await handleMessages(body, init.signal, bridge, token)
+            const headers = init.headers ?? (input instanceof Request ? input.headers : undefined)
+            const response = await handleMessages(body, init.signal, bridge, token, headers)
             if (body.stream === false && response.ok) {
               return new Response(JSON.stringify(await collectJson(response.body)), {
                 status: 200,
